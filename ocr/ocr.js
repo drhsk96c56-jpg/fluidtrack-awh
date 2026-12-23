@@ -1,57 +1,39 @@
 // Texterkennung für Etiketten. Läuft komplett auf dem Gerät: Programm und
-// Sprachdaten liegen neben dieser Datei, das Foto wird nirgendwohin geschickt.
-// Quellen: tesseract.js, tesseract.js-core, @tesseract.js-data/deu (npm).
+// Modelle liegen neben dieser Datei, das Foto wird nirgendwohin geschickt.
+// Quellen: PP-OCRv6 small (PaddleOCR, Apache 2.0) und onnxruntime-web (MIT).
 (() => {
   const base = new URL('./', document.currentScript.src).href;
+  const waiting = new Map();
   let worker;
+  let nextId = 0;
 
-  function script(src) {
-    return new Promise((resolve, reject) => {
-      const s = document.createElement('script');
-      s.src = src;
-      s.onload = resolve;
-      s.onerror = () => {
-        s.remove();
-        reject(new Error('Texterkennung konnte nicht geladen werden.'));
-      };
-      document.head.append(s);
-    });
-  }
-
-  async function createWorker() {
-    if (!window.Tesseract) await script(base + 'tesseract.min.js');
-    const w = await Tesseract.createWorker('deu', 1, {
-      workerPath: base + 'worker.min.js',
-      corePath: base + 'tesseract-core-simd-lstm.wasm.js',
-      langPath: base,
-      workerBlobURL: false,
-    });
-    // 11 = Text in beliebiger Anordnung, passend für Etiketten
-    await w.setParameters({ tessedit_pageseg_mode: '11' });
+  function start() {
+    const w = new Worker(base + 'worker.js', { type: 'module' });
+    w.onmessage = ({ data }) => {
+      const job = waiting.get(data.id);
+      waiting.delete(data.id);
+      if (data.error) job?.reject(new Error(data.error));
+      else job?.resolve(JSON.stringify(data.lines));
+    };
+    w.onerror = () => {
+      for (const job of waiting.values()) {
+        job.reject(new Error('Texterkennung konnte nicht geladen werden.'));
+      }
+      waiting.clear();
+      w.terminate();
+      worker = undefined; // nächster Versuch lädt neu
+    };
     return w;
   }
 
-  /** Liefert die Zeilen als JSON: [{text, height, confidence}]. */
-  window.fluidtrackReadLabel = async (bytes) => {
-    worker ??= createWorker();
-    let w;
-    try {
-      w = await worker;
-    } catch (e) {
-      worker = undefined; // nächster Versuch lädt neu
-      throw e;
-    }
-    const { data } = await w.recognize(new Blob([bytes]), {}, { blocks: true });
-    const lines = (data.blocks ?? [])
-      .flatMap((b) => b.paragraphs)
-      .flatMap((p) => p.lines)
-      .map((l) => ({
-        text: l.text.trim(),
-        height: l.bbox.y1 - l.bbox.y0,
-        confidence: l.confidence,
-      }));
-    return JSON.stringify(lines);
-  };
+  /** Liefert die Zeilen als JSON: [{text, height, confidence, x, y, w}]. */
+  window.fluidtrackReadLabel = (bytes) =>
+    new Promise((resolve, reject) => {
+      worker ??= start();
+      const id = nextId++;
+      waiting.set(id, { resolve, reject });
+      worker.postMessage({ id, bytes });
+    });
 
   /** Verkleinert das Foto auf höchstens [max] Pixel Kantenlänge (JPEG). */
   window.fluidtrackShrink = async (bytes, max) => {
